@@ -50,7 +50,7 @@ const SECURITY_PROVIDERS: ReadonlyArray<MetaProviderRef> = [
 
 /**
  * Per-profile state (the `SecurityManager` instance) lives in this
- * closure so concurrent profiles can't share manager/SQLite handles.
+ * closure so concurrent profiles can't share manager or storage handles.
  */
 export const createPlugin: VibePluginFactory = (_ctx: ProfileContext): VibePlugin => {
   const manager = new SecurityManager();

@@ -1,65 +1,155 @@
 /**
- * Agent-side SQLite cache for scan runs, findings, evidence.
+ * Agent-side encrypted cache for scan runs, findings, and evidence.
  *
  * Findings live primarily in the backend (Prisma), but the agent keeps
  * a local cache so the UI is responsive without round-tripping every
  * query, and so failed pushes are retried on reconnect (rows with
  * `pushed=false`).
+ *
+ * Persistence routes exclusively through the host's encrypted
+ * `StorageProvider` (backed by encrypted Skalex in the agent runtime).
+ * Plaintext SQLite files are never written to disk; when no storage
+ * provider is attached (e.g. unit tests), records remain memory-only.
  */
-import { Database } from "bun:sqlite";
-import * as path from "node:path";
-import { promises as fs } from "node:fs";
+import type { StorageProvider } from "@vibecontrols/plugin-sdk/contract";
 
+import { redactSecret } from "./fingerprint.js";
 import type { EvidenceRecord, FindingRecord, ScanRunRecord, SecurityScanStatus } from "./types.js";
 
-type Bindable = string | number | bigint | boolean | null | Uint8Array;
+const STORAGE_NAMESPACE = "security";
+const RUNS_INDEX_KEY = "runs:index";
+const FINDINGS_INDEX_KEY = "findings:index";
+const EVIDENCE_INDEX_KEY = "evidence:index";
+const RUN_PREFIX = "run:";
+const FINDING_PREFIX = "finding:";
+const EVIDENCE_PREFIX = "evidence:";
+
+const REDACTED_MARKER_RE = /^.{0,4}…[0-9a-f]{12}….{0,4}$/;
+const SENSITIVE_REF_KEYS = new Set([
+  "author",
+  "authoremail",
+  "committer",
+  "committeremail",
+  "email",
+  "secret",
+  "match",
+  "token",
+  "password",
+]);
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+
+function sanitizeRepoUrl(repoUrl: string): string {
+  try {
+    const parsed = new URL(repoUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString();
+    }
+  } catch {
+    // Non-URL remote specs (e.g. git@github.com:org/repo.git) pass through unchanged.
+  }
+  return repoUrl;
+}
+
+function sanitizeJsonValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.replace(EMAIL_RE, "[REDACTED_EMAIL]");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_REF_KEYS.has(k.toLowerCase())) continue;
+      out[k] = sanitizeJsonValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeRawProviderRef(rawRef?: string): string | undefined {
+  if (!rawRef) return undefined;
+  try {
+    const parsed = JSON.parse(rawRef) as unknown;
+    const cleaned = sanitizeJsonValue(parsed);
+    return JSON.stringify(cleaned);
+  } catch {
+    return rawRef.replace(EMAIL_RE, "[REDACTED_EMAIL]");
+  }
+}
+
+function sanitizeFindingForCache(f: FindingRecord): FindingRecord {
+  let redactedSample = f.redactedSample;
+  if (
+    f.category === "secret" &&
+    redactedSample &&
+    redactedSample !== "REDACTED" &&
+    redactedSample !== "[REDACTED]" &&
+    !REDACTED_MARKER_RE.test(redactedSample)
+  ) {
+    redactedSample = redactSecret(redactedSample);
+  }
+  return {
+    ...f,
+    rawProviderRef: sanitizeRawProviderRef(f.rawProviderRef),
+    redactedSample,
+  };
+}
+
+function findingCompositeKey(vibeId: string, fingerprint: string): string {
+  return `${vibeId}:${fingerprint}`;
+}
 
 export class AgentSecurityStore {
-  private db?: Database;
+  private storage?: StorageProvider;
+  private initialized = false;
+  private runs = new Map<string, ScanRunRecord>();
+  private findings = new Map<string, FindingRecord>();
+  private evidence = new Map<string, EvidenceRecord>();
+  private pendingWrite: Promise<void> = Promise.resolve();
 
-  async init(dataDir: string): Promise<void> {
-    const dir = path.join(dataDir, "security");
-    await fs.mkdir(dir, { recursive: true });
-    this.db = new Database(path.join(dir, "security.sqlite"));
-    this.db.exec(SCHEMA_SQL);
+  async init(storage?: StorageProvider): Promise<void> {
+    this.storage = storage;
+    this.runs.clear();
+    this.findings.clear();
+    this.evidence.clear();
+    this.pendingWrite = Promise.resolve();
+    this.initialized = true;
+
+    if (!storage) return;
+
+    await this.hydrateFromStorage(storage);
+  }
+
+  async flush(): Promise<void> {
+    await this.pendingWrite;
   }
 
   close(): void {
-    this.db?.close();
-    this.db = undefined;
+    this.storage = undefined;
+    this.runs.clear();
+    this.findings.clear();
+    this.evidence.clear();
+    this.initialized = false;
   }
 
   // ── Scan runs ────────────────────────────────────────────────────────
 
   insertRun(run: ScanRunRecord): void {
-    this.requireDb()
-      .prepare(
-        `INSERT OR REPLACE INTO security_scan_runs
-         (run_id, vibe_id, workspace_id, repo_url, commit_sha, stage, provider_name,
-          status, conclusion, started_at, finished_at, duration_ms, summary_json,
-          policy_level, error_reason, pushed)
-         VALUES ($run_id, $vibe_id, $workspace_id, $repo_url, $commit_sha, $stage,
-          $provider_name, $status, $conclusion, $started_at, $finished_at,
-          $duration_ms, $summary_json, $policy_level, $error_reason, $pushed)`,
-      )
-      .run({
-        $run_id: run.runId,
-        $vibe_id: run.vibeId,
-        $workspace_id: run.workspaceId,
-        $repo_url: run.repoUrl,
-        $commit_sha: run.commit,
-        $stage: run.stage,
-        $provider_name: run.providerName,
-        $status: run.status,
-        $conclusion: run.conclusion ?? null,
-        $started_at: run.startedAt ?? null,
-        $finished_at: run.finishedAt ?? null,
-        $duration_ms: run.durationMs ?? null,
-        $summary_json: JSON.stringify(run.summary),
-        $policy_level: run.policyLevel,
-        $error_reason: run.errorReason ?? null,
-        $pushed: run.pushed ? 1 : 0,
-      });
+    this.requireInitialized();
+    const sanitized: ScanRunRecord = {
+      ...run,
+      repoUrl: sanitizeRepoUrl(run.repoUrl),
+      summary: { ...run.summary },
+    };
+    this.runs.set(sanitized.runId, sanitized);
+    this.enqueuePersist(async (storage) => {
+      await storage.set(STORAGE_NAMESPACE, `${RUN_PREFIX}${sanitized.runId}`, sanitized);
+      await storage.set(STORAGE_NAMESPACE, RUNS_INDEX_KEY, [...this.runs.keys()]);
+    });
   }
 
   updateRunStatus(
@@ -67,94 +157,55 @@ export class AgentSecurityStore {
     status: SecurityScanStatus,
     extra: Partial<ScanRunRecord> = {},
   ): void {
-    const db = this.requireDb();
-    const set: string[] = ["status = $status"];
-    const params: Record<string, Bindable> = { $status: status, $run_id: runId };
-    if (extra.conclusion !== undefined) {
-      set.push("conclusion = $conclusion");
-      params.$conclusion = extra.conclusion;
-    }
-    if (extra.startedAt !== undefined) {
-      set.push("started_at = $started_at");
-      params.$started_at = extra.startedAt;
-    }
-    if (extra.finishedAt !== undefined) {
-      set.push("finished_at = $finished_at");
-      params.$finished_at = extra.finishedAt;
-    }
-    if (extra.durationMs !== undefined) {
-      set.push("duration_ms = $duration_ms");
-      params.$duration_ms = extra.durationMs;
-    }
-    if (extra.summary !== undefined) {
-      set.push("summary_json = $summary_json");
-      params.$summary_json = JSON.stringify(extra.summary);
-    }
-    if (extra.errorReason !== undefined) {
-      set.push("error_reason = $error_reason");
-      params.$error_reason = extra.errorReason;
-    }
-    if (extra.pushed !== undefined) {
-      set.push("pushed = $pushed");
-      params.$pushed = extra.pushed ? 1 : 0;
-    }
-    db.prepare(`UPDATE security_scan_runs SET ${set.join(", ")} WHERE run_id = $run_id`).run(
-      params,
-    );
+    this.requireInitialized();
+    const existing = this.runs.get(runId);
+    if (!existing) return;
+
+    const updated: ScanRunRecord = {
+      ...existing,
+      status,
+      ...(extra.conclusion !== undefined ? { conclusion: extra.conclusion } : {}),
+      ...(extra.startedAt !== undefined ? { startedAt: extra.startedAt } : {}),
+      ...(extra.finishedAt !== undefined ? { finishedAt: extra.finishedAt } : {}),
+      ...(extra.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
+      ...(extra.summary !== undefined ? { summary: { ...extra.summary } } : {}),
+      ...(extra.errorReason !== undefined ? { errorReason: extra.errorReason } : {}),
+      ...(extra.pushed !== undefined ? { pushed: extra.pushed } : {}),
+    };
+    this.runs.set(runId, updated);
+    this.enqueuePersist(async (storage) => {
+      await storage.set(STORAGE_NAMESPACE, `${RUN_PREFIX}${runId}`, updated);
+    });
   }
 
   getRun(runId: string): ScanRunRecord | undefined {
-    const row = this.requireDb()
-      .prepare(`SELECT * FROM security_scan_runs WHERE run_id = ?`)
-      .get(runId) as Record<string, unknown> | null;
-    return row ? rowToRunRecord(row) : undefined;
+    this.requireInitialized();
+    const run = this.runs.get(runId);
+    return run ? { ...run, summary: { ...run.summary } } : undefined;
   }
 
   listUnpushedRuns(): ScanRunRecord[] {
-    const rows = this.requireDb()
-      .prepare(`SELECT * FROM security_scan_runs WHERE pushed = 0`)
-      .all() as Array<Record<string, unknown>>;
-    return rows.map(rowToRunRecord);
+    this.requireInitialized();
+    const out: ScanRunRecord[] = [];
+    for (const run of this.runs.values()) {
+      if (!run.pushed) {
+        out.push({ ...run, summary: { ...run.summary } });
+      }
+    }
+    return out;
   }
 
   // ── Findings ─────────────────────────────────────────────────────────
 
   upsertFinding(f: FindingRecord): void {
-    this.requireDb()
-      .prepare(
-        `INSERT OR REPLACE INTO security_findings
-         (fingerprint, vibe_id, scan_run_id, rule_id, title, description, severity, category,
-          cwe_json, cve, file, line, col, package_name, package_version, fixed_version,
-          remediation, status, raw_provider_ref, redacted_sample, first_seen_at, last_seen_at)
-         VALUES ($fingerprint, $vibe_id, $scan_run_id, $rule_id, $title, $description,
-          $severity, $category, $cwe_json, $cve, $file, $line, $col, $package_name,
-          $package_version, $fixed_version, $remediation, $status, $raw_provider_ref,
-          $redacted_sample, $first_seen_at, $last_seen_at)`,
-      )
-      .run({
-        $fingerprint: f.fingerprint,
-        $vibe_id: f.vibeId,
-        $scan_run_id: f.scanRunId,
-        $rule_id: f.ruleId,
-        $title: f.title,
-        $description: f.description ?? null,
-        $severity: f.severity,
-        $category: f.category,
-        $cwe_json: f.cwe ? JSON.stringify(f.cwe) : null,
-        $cve: f.cve ?? null,
-        $file: f.file ?? null,
-        $line: f.line ?? null,
-        $col: f.column ?? null,
-        $package_name: f.packageName ?? null,
-        $package_version: f.packageVersion ?? null,
-        $fixed_version: f.fixedVersion ?? null,
-        $remediation: f.remediation ?? null,
-        $status: f.status,
-        $raw_provider_ref: f.rawProviderRef ?? null,
-        $redacted_sample: f.redactedSample ?? null,
-        $first_seen_at: f.firstSeenAt,
-        $last_seen_at: f.lastSeenAt,
-      });
+    this.requireInitialized();
+    const sanitized = sanitizeFindingForCache(f);
+    const key = findingCompositeKey(sanitized.vibeId, sanitized.fingerprint);
+    this.findings.set(key, sanitized);
+    this.enqueuePersist(async (storage) => {
+      await storage.set(STORAGE_NAMESPACE, `${FINDING_PREFIX}${key}`, sanitized);
+      await storage.set(STORAGE_NAMESPACE, FINDINGS_INDEX_KEY, [...this.findings.keys()]);
+    });
   }
 
   listFindings(filter: {
@@ -163,168 +214,91 @@ export class AgentSecurityStore {
     status?: string;
     limit?: number;
   }): FindingRecord[] {
-    const where: string[] = [];
-    const params: Record<string, Bindable> = {};
-    if (filter.vibeId) {
-      where.push("vibe_id = $vibe_id");
-      params.$vibe_id = filter.vibeId;
-    }
-    if (filter.severity) {
-      where.push("severity = $severity");
-      params.$severity = filter.severity;
-    }
-    if (filter.status) {
-      where.push("status = $status");
-      params.$status = filter.status;
-    }
-    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    this.requireInitialized();
     const limit = Math.min(filter.limit ?? 200, 1000);
-    const rows = this.requireDb()
-      .prepare(
-        `SELECT * FROM security_findings ${whereSql} ORDER BY last_seen_at DESC LIMIT ${limit}`,
-      )
-      .all(params) as Array<Record<string, unknown>>;
-    return rows.map(rowToFindingRecord);
+    const matches: FindingRecord[] = [];
+    for (const f of this.findings.values()) {
+      if (filter.vibeId && f.vibeId !== filter.vibeId) continue;
+      if (filter.severity && f.severity !== filter.severity) continue;
+      if (filter.status && f.status !== filter.status) continue;
+      matches.push({ ...f, cwe: f.cwe ? [...f.cwe] : undefined });
+    }
+    matches.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+    return matches.slice(0, limit);
   }
 
   // ── Evidence ─────────────────────────────────────────────────────────
 
   upsertEvidence(e: EvidenceRecord): void {
-    this.requireDb()
-      .prepare(
-        `INSERT OR REPLACE INTO security_evidence
-         (evidence_id, scan_run_id, type, local_path, sha256, size_bytes, uploaded, s3_bucket, s3_key)
-         VALUES ($evidence_id, $scan_run_id, $type, $local_path, $sha256, $size_bytes, $uploaded, $s3_bucket, $s3_key)`,
-      )
-      .run({
-        $evidence_id: e.evidenceId,
-        $scan_run_id: e.scanRunId,
-        $type: e.type,
-        $local_path: e.localPath,
-        $sha256: e.sha256,
-        $size_bytes: e.sizeBytes,
-        $uploaded: e.uploaded ? 1 : 0,
-        $s3_bucket: e.s3Bucket ?? null,
-        $s3_key: e.s3Key ?? null,
-      });
+    this.requireInitialized();
+    const copy: EvidenceRecord = { ...e };
+    this.evidence.set(copy.evidenceId, copy);
+    this.enqueuePersist(async (storage) => {
+      await storage.set(STORAGE_NAMESPACE, `${EVIDENCE_PREFIX}${copy.evidenceId}`, copy);
+      await storage.set(STORAGE_NAMESPACE, EVIDENCE_INDEX_KEY, [...this.evidence.keys()]);
+    });
+  }
+
+  getEvidence(evidenceId: string): EvidenceRecord | undefined {
+    this.requireInitialized();
+    const e = this.evidence.get(evidenceId);
+    return e ? { ...e } : undefined;
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────
 
-  private requireDb(): Database {
-    if (!this.db) throw new Error("Agent security store not initialized");
-    return this.db;
+  private requireInitialized(): void {
+    if (!this.initialized) {
+      throw new Error("Agent security store not initialized");
+    }
   }
-}
 
-const SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS security_scan_runs (
-    run_id        TEXT PRIMARY KEY,
-    vibe_id       TEXT NOT NULL,
-    workspace_id  TEXT NOT NULL,
-    repo_url      TEXT NOT NULL,
-    commit_sha    TEXT NOT NULL,
-    stage         TEXT NOT NULL,
-    provider_name TEXT NOT NULL,
-    status        TEXT NOT NULL,
-    conclusion    TEXT,
-    started_at    INTEGER,
-    finished_at   INTEGER,
-    duration_ms   INTEGER,
-    summary_json  TEXT NOT NULL DEFAULT '{}',
-    policy_level  TEXT NOT NULL,
-    error_reason  TEXT,
-    pushed        INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE INDEX IF NOT EXISTS idx_security_scan_runs_vibe_stage ON security_scan_runs(vibe_id, stage);
-  CREATE INDEX IF NOT EXISTS idx_security_scan_runs_pushed ON security_scan_runs(pushed);
+  private enqueuePersist(fn: (storage: StorageProvider) => Promise<void>): void {
+    const storage = this.storage;
+    if (!storage) return;
+    this.pendingWrite = this.pendingWrite
+      .then(() => fn(storage))
+      .catch(() => {
+        // Persistence errors do not crash in-memory cache updates.
+      });
+  }
 
-  CREATE TABLE IF NOT EXISTS security_findings (
-    fingerprint        TEXT NOT NULL,
-    vibe_id            TEXT NOT NULL,
-    scan_run_id        TEXT NOT NULL,
-    rule_id            TEXT NOT NULL,
-    title              TEXT NOT NULL,
-    description        TEXT,
-    severity           TEXT NOT NULL,
-    category           TEXT NOT NULL,
-    cwe_json           TEXT,
-    cve                TEXT,
-    file               TEXT,
-    line               INTEGER,
-    col                INTEGER,
-    package_name       TEXT,
-    package_version    TEXT,
-    fixed_version      TEXT,
-    remediation        TEXT,
-    status             TEXT NOT NULL DEFAULT 'open',
-    raw_provider_ref   TEXT,
-    redacted_sample    TEXT,
-    first_seen_at      INTEGER NOT NULL,
-    last_seen_at       INTEGER NOT NULL,
-    PRIMARY KEY (fingerprint, vibe_id)
-  );
-  CREATE INDEX IF NOT EXISTS idx_security_findings_vibe ON security_findings(vibe_id, severity, status);
-  CREATE INDEX IF NOT EXISTS idx_security_findings_scan ON security_findings(scan_run_id);
+  private async hydrateFromStorage(storage: StorageProvider): Promise<void> {
+    const runKeys = new Set<string>();
+    const findingKeys = new Set<string>();
+    const evidenceKeys = new Set<string>();
 
-  CREATE TABLE IF NOT EXISTS security_evidence (
-    evidence_id   TEXT PRIMARY KEY,
-    scan_run_id   TEXT NOT NULL,
-    type          TEXT NOT NULL,
-    local_path    TEXT NOT NULL,
-    sha256        TEXT NOT NULL,
-    size_bytes    INTEGER NOT NULL,
-    uploaded      INTEGER NOT NULL DEFAULT 0,
-    s3_bucket     TEXT,
-    s3_key        TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_security_evidence_scan ON security_evidence(scan_run_id);
-`;
+    const indexedRuns = await storage.get<string[]>(STORAGE_NAMESPACE, RUNS_INDEX_KEY);
+    for (const id of indexedRuns ?? []) runKeys.add(`${RUN_PREFIX}${id}`);
 
-function rowToRunRecord(row: Record<string, unknown>): ScanRunRecord {
-  return {
-    runId: row.run_id as string,
-    vibeId: row.vibe_id as string,
-    workspaceId: row.workspace_id as string,
-    repoUrl: row.repo_url as string,
-    commit: row.commit_sha as string,
-    stage: row.stage as ScanRunRecord["stage"],
-    providerName: row.provider_name as string,
-    status: row.status as ScanRunRecord["status"],
-    conclusion: (row.conclusion as ScanRunRecord["conclusion"]) ?? undefined,
-    startedAt: (row.started_at as number) ?? undefined,
-    finishedAt: (row.finished_at as number) ?? undefined,
-    durationMs: (row.duration_ms as number) ?? undefined,
-    summary: JSON.parse((row.summary_json as string) || "{}") as ScanRunRecord["summary"],
-    policyLevel: row.policy_level as ScanRunRecord["policyLevel"],
-    errorReason: (row.error_reason as string) ?? undefined,
-    pushed: Boolean(row.pushed),
-  };
-}
+    const indexedFindings = await storage.get<string[]>(STORAGE_NAMESPACE, FINDINGS_INDEX_KEY);
+    for (const key of indexedFindings ?? []) findingKeys.add(`${FINDING_PREFIX}${key}`);
 
-function rowToFindingRecord(row: Record<string, unknown>): FindingRecord {
-  return {
-    fingerprint: row.fingerprint as string,
-    vibeId: row.vibe_id as string,
-    scanRunId: row.scan_run_id as string,
-    ruleId: row.rule_id as string,
-    title: row.title as string,
-    description: (row.description as string) ?? undefined,
-    severity: row.severity as FindingRecord["severity"],
-    category: row.category as FindingRecord["category"],
-    cwe: row.cwe_json ? (JSON.parse(row.cwe_json as string) as string[]) : undefined,
-    cve: (row.cve as string) ?? undefined,
-    file: (row.file as string) ?? undefined,
-    line: (row.line as number) ?? undefined,
-    column: (row.col as number) ?? undefined,
-    packageName: (row.package_name as string) ?? undefined,
-    packageVersion: (row.package_version as string) ?? undefined,
-    fixedVersion: (row.fixed_version as string) ?? undefined,
-    remediation: (row.remediation as string) ?? undefined,
-    status: row.status as FindingRecord["status"],
-    rawProviderRef: (row.raw_provider_ref as string) ?? undefined,
-    redactedSample: (row.redacted_sample as string) ?? undefined,
-    firstSeenAt: row.first_seen_at as number,
-    lastSeenAt: row.last_seen_at as number,
-  };
+    const indexedEvidence = await storage.get<string[]>(STORAGE_NAMESPACE, EVIDENCE_INDEX_KEY);
+    for (const id of indexedEvidence ?? []) evidenceKeys.add(`${EVIDENCE_PREFIX}${id}`);
+
+    if (storage.list) {
+      const listed = await storage.list(STORAGE_NAMESPACE);
+      for (const k of listed) {
+        if (k.startsWith(RUN_PREFIX)) runKeys.add(k);
+        else if (k.startsWith(FINDING_PREFIX)) findingKeys.add(k);
+        else if (k.startsWith(EVIDENCE_PREFIX)) evidenceKeys.add(k);
+      }
+    }
+
+    for (const key of runKeys) {
+      const run = await storage.get<ScanRunRecord>(STORAGE_NAMESPACE, key);
+      if (run) this.runs.set(run.runId, run);
+    }
+    for (const key of findingKeys) {
+      const finding = await storage.get<FindingRecord>(STORAGE_NAMESPACE, key);
+      if (finding) {
+        this.findings.set(findingCompositeKey(finding.vibeId, finding.fingerprint), finding);
+      }
+    }
+    for (const key of evidenceKeys) {
+      const ev = await storage.get<EvidenceRecord>(STORAGE_NAMESPACE, key);
+      if (ev) this.evidence.set(ev.evidenceId, ev);
+    }
+  }
 }

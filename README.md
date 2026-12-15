@@ -1,6 +1,6 @@
 # @vibecontrols/vibe-plugin-security
 
-Security lifecycle orchestrator for the [VibeControls](https://vibecontrols.com) agent. Owns `/api/security/*`, the `vibe security` CLI, the SQLite cache of scan runs and findings, the evidence uploader, and the dispatcher that resolves which security provider to invoke per lifecycle stage.
+Security lifecycle orchestrator for the [VibeControls](https://vibecontrols.com) agent. Owns `/api/security/*`, the `vibe security` CLI, the encrypted cache of scan runs and findings (via the host `StorageProvider`), the evidence uploader, and the dispatcher that resolves which security provider to invoke per lifecycle stage.
 
 This plugin does **not** scan anything by itself. It dispatches to concrete provider plugins registered on the agent's service registry under the per-stage provider types `security.secrets`, `security.sbom`, `security.release` (and future per-stage types). The user selects a default provider per stage; the meta plugin handles the rest.
 
@@ -20,13 +20,13 @@ vibe plugin install @vibecontrols/vibe-plugin-security-release-gate # OPA Rego a
 
 ## Capabilities
 
-| Capability  | Value  | Why                                                        |
-| ----------- | ------ | ---------------------------------------------------------- |
-| `storage`   | `rw`   | SQLite cache of scan runs / findings / evidence            |
-| `broadcast` | `true` | Real-time WebSocket progress events                        |
-| `audit`     | `true` | Audit log every scan, finding, exception                   |
-| `telemetry` | `true` | Scan duration, finding count, conclusion                   |
-| `gateway`   | `true` | Pushes findings + evidence to backend via `workspaceQuery` |
+| Capability  | Value  | Why                                                             |
+| ----------- | ------ | --------------------------------------------------------------- |
+| `storage`   | `rw`   | Encrypted host storage cache of scan runs / findings / evidence |
+| `broadcast` | `true` | Real-time WebSocket progress events                             |
+| `audit`     | `true` | Audit log every scan, finding, exception                        |
+| `telemetry` | `true` | Scan duration, finding count, conclusion                        |
+| `gateway`   | `true` | Pushes findings + evidence to backend via `workspaceQuery`      |
 
 ## REST surface
 

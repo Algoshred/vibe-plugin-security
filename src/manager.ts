@@ -6,7 +6,7 @@
  *    ▼                                        │
  *   routes.ts ──► SecurityManager ──► dispatcher ──► provider.run()
  *                       │                            (in-process)
- *                       ├── agent-store (SQLite)
+ *                       ├── agent-store (encrypted host StorageProvider)
  *                       ├── normalizer
  *                       ├── evidence-uploader ──► backend presign + S3 PUT
  *                       └── workspaceQuery ──► pushSecurityScanRun mutation
@@ -81,12 +81,13 @@ export class SecurityManager {
     this.host = host;
     this.log = new BoundLogger(host.logger, LOG_SOURCE);
     this.dataDir = host.getDataDir?.() ?? path.join(homedir(), ".boff/vibecontrols");
-    await this.store.init(this.dataDir);
+    await this.store.init(host.storage);
     this.dispatcher.init(host);
     void this.retryUnpushed();
   }
 
   async stop(): Promise<void> {
+    await this.store.flush();
     this.store.close();
   }
 
@@ -207,6 +208,7 @@ export class SecurityManager {
     const enrichedConfig = this.enrichStageConfig(
       req.stage,
       req.vibeId,
+      req.commit,
       req.config ?? cfg?.stageConfig ?? {},
     );
 
@@ -298,27 +300,35 @@ export class SecurityManager {
   private enrichStageConfig(
     stage: SecurityStage,
     vibeId: string,
+    _commit: string,
     incoming: Record<string, unknown>,
   ): Record<string, unknown> {
     if (stage !== "promote.prod") return incoming;
     const upstreamScanRunId = incoming.upstreamScanRunId as string | undefined;
     if (!upstreamScanRunId) return incoming;
     const upstreamRun = this.store.getRun(upstreamScanRunId);
-    const upstreamFindings = this.store
-      .listFindings({ vibeId })
-      .filter((f) => f.scanRunId === upstreamScanRunId)
-      .map((f) => ({
-        fingerprint: f.fingerprint,
-        ruleId: f.ruleId,
-        title: f.title,
-        severity: f.severity,
-        category: f.category,
-        status: f.status,
-        cve: f.cve,
-        packageName: f.packageName,
-      }));
+    const upstreamFindings = upstreamRun
+      ? this.store
+          .listFindings({ vibeId })
+          .filter((f) => f.scanRunId === upstreamScanRunId)
+          .map((f) => ({
+            fingerprint: f.fingerprint,
+            ruleId: f.ruleId,
+            title: f.title,
+            severity: f.severity,
+            category: f.category,
+            status: f.status,
+            cve: f.cve,
+            packageName: f.packageName,
+          }))
+      : [];
     return {
       ...incoming,
+      upstreamRunFound: Boolean(upstreamRun),
+      upstreamRunStatus: upstreamRun?.status,
+      upstreamRunVibeId: upstreamRun?.vibeId,
+      upstreamRunCommit: upstreamRun?.commit,
+      upstreamRunStage: upstreamRun?.stage,
       upstreamFindings,
       upstreamSummary: upstreamRun?.summary,
     };

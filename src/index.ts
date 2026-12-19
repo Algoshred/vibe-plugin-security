@@ -9,6 +9,7 @@
  * pushes them to the backend, and gates releases via the OPA-backed
  * policy decision.
  */
+import { readFileSync } from "node:fs";
 import {
   createLifecycleHooks,
   provisionMetaProviders,
@@ -27,7 +28,22 @@ import { SecurityManager } from "./manager.js";
 import { createSecurityRoutes } from "./routes.js";
 
 const PLUGIN_NAME = "security";
-const PLUGIN_VERSION = "2026.527.1";
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 /**
  * Provider packages this meta routes to + per-platform defaults. The meta —

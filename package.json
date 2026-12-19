@@ -4,7 +4,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "description": "Security lifecycle orchestrator — dispatches to per-stage security providers (secrets, sbom, release-gate, etc.).",
+  "description": "Security lifecycle orchestrator \u2014 dispatches to per-stage security providers (secrets, sbom, release-gate, etc.).",
   "engines": {
     "bun": ">=1.4.4"
   },
@@ -100,7 +100,8 @@
     "dist/**/*",
     "!dist/**/*.map",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "vibe-plugin.sig.json"
   ],
   "packageManager": "bun@1.4.4",
   "boff": {
